@@ -13,6 +13,10 @@
 
 - Тесты хранилище и нарезка ([0570a2b](https://github.com/allakin/Design-review-checker/commit/0570a2b0e9e35ade22a04666c2905998d9d58935))
 
+### Документация
+
+- README — замена скриншота и видео в «Как пользоваться», без плашки Video tests ([2cf2f5a](https://github.com/allakin/Design-review-checker/commit/2cf2f5a773cf29673976b139f36e25570f2835b4))
+
 ## [1.2.1] — 2026-11-02
 
 ### Исправления
