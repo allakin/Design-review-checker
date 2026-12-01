@@ -5,6 +5,10 @@ import { MemDir } from '../helpers/fs.js';
 import { makeIssue } from '../helpers/env.js';
 import * as store from '../../lib/store.js';
 import * as folder from '../../lib/folder.js';
+import * as videos from '../../lib/videos.js';
+import { installEmbeddedVideos, VIDEO_DATA_SLOT } from '../../lib/report.js';
+import { JSDOM } from 'jsdom';
+import { resolveObjectURL } from 'node:buffer';
 
 after(closePage);
 
@@ -55,10 +59,125 @@ describe('страница отчёта', () => {
   test('«Скачать HTML» скачивает самодостаточный файл', async () => {
     const { $, downloads } = await report();
     $('#btn-html').click();
+    await sleep(30);
     assert.equal(downloads.length, 1);
     assert.match(downloads[0].name, /^Дизайн-ревью — Оплата — \d{4}-\d{2}-\d{2}\.html$/);
     assert.match(downloads[0].href, /^blob:/);
     assert.equal($('#status').textContent, 'HTML-файл скачан');
+  });
+
+  test('«Скачать HTML» встраивает видео в файл: открытый файл показывает то же видео', async () => {
+    const bytes = Buffer.from(Array.from({ length: 4 * 1024 * 1024 }, (_, i) => (i * 7) % 256)); // больше одного куска base64
+    const id = crypto.randomUUID();
+    const page = await loadPage('pages/report', {
+      setup: async () => {
+        const r = await store.createReview({ title: 'С видео' });
+        await videos.putVideo(id, new Blob([bytes], { type: 'video/quicktime' }));
+        await store.addIssue(r.id, makeIssue({ video: { id, name: 'Запись экрана.mov', type: 'video/quicktime', size: bytes.length, addedAt: 1 } }));
+      },
+    });
+    page.$('#btn-html').click();
+    await sleep(100);
+    assert.equal(page.downloads.length, 1);
+    assert.equal(page.$('#status').textContent, 'HTML-файл скачан, видео встроено: 1');
+    const html = await resolveObjectURL(page.downloads[0].href).text();
+    assert.ok(!html.includes(VIDEO_DATA_SLOT));
+    assert.ok(html.match(new RegExp(`data-video-data="${id}"`, 'g')).length >= 2, 'видео разбито на куски');
+
+    // Открываем скачанный файл: встроенный скрипт отдаёт плееру то же видео.
+    const made = [];
+    const original = URL.createObjectURL;
+    URL.createObjectURL = (blob) => (made.push(blob), `blob:file/${made.length}`);
+    try {
+      const doc = new JSDOM(html).window.document;
+      installEmbeddedVideos(doc);
+      assert.equal(doc.querySelector(`video[data-video-id="${id}"]`).getAttribute('src'), 'blob:file/1');
+    } finally {
+      URL.createObjectURL = original;
+    }
+    assert.deepEqual(Buffer.from(await made[0].arrayBuffer()), bytes);
+    assert.equal(made[0].type, 'video/quicktime');
+  });
+
+  test('«Скачать HTML»: видео нет в расширении — в файле подсказка вместо плеера', async () => {
+    const page = await loadPage('pages/report', {
+      setup: async () => {
+        const r = await store.createReview({ title: 'Без файла' });
+        await store.addIssue(r.id, makeIssue({ video: { id: crypto.randomUUID(), name: 'пропало.mov', type: 'video/quicktime', size: 1, addedAt: 1 } }));
+      },
+    });
+    page.$('#btn-html').click();
+    await sleep(60);
+    assert.equal(page.$('#status').textContent, 'HTML-файл скачан');
+    const doc = new JSDOM(await resolveObjectURL(page.downloads[0].href).text()).window.document;
+    assert.equal(doc.querySelector('video'), null);
+    assert.match(doc.querySelector('.video-missing').textContent, /«пропало\.mov» не удалось встроить/);
+  });
+
+  // Ревью с одним видео: файл в хранилище видео (null — файла нет), описание в замечании.
+  async function reportWithVideo({ content = 'ролик', action = '', withFolder = false, permission = 'granted' } = {}) {
+    const id = crypto.randomUUID();
+    const ctx = {};
+    const page = await loadPage('pages/report', {
+      setup: async () => {
+        if (withFolder) ctx.root = await connectFolder(MemDir, { permission });
+        ctx.review = await store.createReview({ title: 'Видео-ревью' });
+        if (content !== null) await videos.putVideo(id, new Blob([content], { type: 'video/mp4' }));
+        await store.addIssue(ctx.review.id, makeIssue({ video: { id, name: 'clip.mp4', type: 'video/mp4', size: content?.length ?? 1, addedAt: 1 } }));
+      },
+    });
+    if (!action) return { ...page, ...ctx, id };
+    const reloaded = await loadPage('pages/report', {
+      query: `?id=${ctx.review.id}&action=${action}`,
+      setup: async (env) => {
+        for (const [k, v] of page.chrome.storage.local.data) await env.chrome.storage.local.set({ [k]: v });
+        for (const [n, db] of page.indexedDB.databases) env.indexedDB.databases.set(n, db);
+      },
+    });
+    await sleep(100);
+    return { ...reloaded, ...ctx, id };
+  }
+
+  test('просмотр отчёта в расширении: плеер получает видео из хранилища', async () => {
+    const page = await reportWithVideo({ content: 'ролик для просмотра' });
+    const player = page.$('.video-block video');
+    assert.equal(player.dataset.videoId, page.id);
+    assert.match(player.getAttribute('src'), /^blob:/);
+    assert.equal(await resolveObjectURL(player.getAttribute('src')).text(), 'ролик для просмотра');
+  });
+
+  test('просмотр отчёта в расширении: видео нет в хранилище — подсказка вместо плеера', async () => {
+    const page = await reportWithVideo({ content: null });
+    assert.equal(page.$('.video-block video'), null);
+    assert.equal(page.$('.video-block .video-missing').textContent, 'Видео не найдено в расширении');
+  });
+
+  test('action=html без доступа к папке — скачивается файл со встроенным видео', async () => {
+    const page = await reportWithVideo({ action: 'html', withFolder: true, permission: 'prompt', content: 'в скачанный файл' });
+    assert.equal(page.downloads.length, 1);
+    assert.equal(page.$('#status').textContent, 'HTML-файл скачан, видео встроено: 1');
+    const html = await resolveObjectURL(page.downloads[0].href).text();
+    assert.ok(html.includes(Buffer.from('в скачанный файл').toString('base64')));
+  });
+
+  test('action=html с папкой — Отчёт.html ссылается на файл в videos/, видео записано рядом', async () => {
+    const page = await reportWithVideo({ action: 'html', withFolder: true, content: 'в папку' });
+    assert.equal(page.downloads.length, 0);
+    const [sub] = page.root.list();
+    const [name] = page.root.list(`${sub}/videos`);
+    assert.equal(page.root.at(`${sub}/videos/${name}`).text(), 'в папку');
+    const report = page.root.at(`${sub}/Отчёт.html`).text();
+    assert.ok(report.includes(`src="videos/${encodeURIComponent(name)}"`));
+    assert.ok(!report.includes('data-video-data'), 'в Отчёт.html папки видео не встраивается');
+  });
+
+  test('«Скачать HTML» без видео — файл без данных видео и без загрузчика', async () => {
+    const { $, downloads } = await report();
+    $('#btn-html').click();
+    await sleep(30);
+    const html = await resolveObjectURL(downloads[0].href).text();
+    assert.ok(!html.includes('data-video-data'));
+    assert.ok(!html.includes(VIDEO_DATA_SLOT));
   });
 
   test('action=html с подключённой папкой — отчёт пишется в reviews-results, а не в «Загрузки»', async () => {
@@ -371,6 +490,26 @@ describe('страница первичной настройки', () => {
     assert.equal(restored.issues[0].title, 'Кнопка');
     assert.match(restored.issues[0].screenshot, /^data:image\/png;base64,/);
     assert.deepEqual(saved.list(), ['Старое ревью — 2026-10-01'], 'дубликат папки не создаётся');
+  });
+
+  test('после переустановки: пропавшее видео — замечание восстанавливается, итог сообщает об этом', async () => {
+    const saved = new MemDir('reviews-results');
+    const video = { id: crypto.randomUUID(), name: 'потерялось.mov', type: 'video/quicktime', size: 3, addedAt: 1 };
+    await videos.putVideo(video.id, new Blob(['abc']));
+    await folder.writeReview(saved, { id: 'old-v', title: 'С видео', createdAt: Date.UTC(2026, 9, 1), updatedAt: Date.UTC(2026, 9, 1), issues: [makeIssue({ video })] });
+    const sub = saved.list()[0];
+    await saved.at(`${sub}/videos`).removeEntry(saved.list(`${sub}/videos`)[0]);
+
+    const page = await loadPage('pages/setup', { query: '?restore=1' });
+    globalThis.showDirectoryPicker = async () => saved;
+    try {
+      page.$('[data-act=pick]').click();
+      await sleep(150);
+    } finally {
+      delete globalThis.showDirectoryPicker;
+    }
+    assert.equal(page.$('.restored').textContent, 'Восстановлено ревью из папки: 1. Не удалось восстановить видео: 1 — эти замечания восстановлены без видео.');
+    assert.equal((await store.getReview('old-v')).issues[0].video, undefined);
   });
 
   test('в выбранной папке нет сохранённых ревью — предлагает указать другую', async () => {

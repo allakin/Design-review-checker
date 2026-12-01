@@ -18,12 +18,13 @@ export class MemFile {
   }
   async getFile() {
     const bytes = this.bytes;
-    return { name: this.name, size: bytes.length, text: async () => new TextDecoder().decode(bytes), arrayBuffer: async () => bytes.buffer };
+    return { name: this.name, size: bytes.length, text: async () => new TextDecoder().decode(bytes), arrayBuffer: async () => bytes.slice().buffer };
   }
   async createWritable() {
     const chunks = [];
     return {
-      write: async (data) => chunks.push(toBytes(data)),
+      // Как в браузере: строка, байты или Blob (видео пишутся Blob'ом).
+      write: async (data) => chunks.push(typeof data?.arrayBuffer === 'function' ? new Uint8Array(await data.arrayBuffer()) : toBytes(data)),
       close: async () => {
         const total = chunks.reduce((n, c) => n + c.length, 0);
         const out = new Uint8Array(total);

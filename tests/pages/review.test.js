@@ -2,10 +2,12 @@ import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadPage, closePage, connectFolder, sleep } from '../helpers/page.js';
 import { MemDir } from '../helpers/fs.js';
-import { makeIssue, PNG } from '../helpers/env.js';
+import { makeIssue, PNG, PNG_2 } from '../helpers/env.js';
 import { readFileSync } from 'node:fs';
+import { resolveObjectURL } from 'node:buffer';
 import * as store from '../../lib/store.js';
 import * as folder from '../../lib/folder.js';
+import * as videos from '../../lib/videos.js';
 import { editorHtml, mountEditor } from '../../pages/md-editor.js';
 
 after(closePage);
@@ -284,6 +286,72 @@ describe('замечания', () => {
     assert.equal(page.$('#lightbox img').src, page.a1.screenshot);
     page.key(page.document, 'Escape');
     assert.equal(page.$('#lightbox').hidden, true);
+  });
+
+  test('«Заменить» ставит вместо скриншота свою картинку и убирает пометки о прежнем снимке', async () => {
+    let rid, iid;
+    const page = await loadPage('pages/review', {
+      setup: async () => {
+        const r = await store.createReview({ title: 'Своя картинка' });
+        rid = r.id;
+        iid = (await store.addIssue(r.id, makeIssue({ screenshotTruncated: true, screenshotNote: 'Снято частично' }))).issue.id;
+      },
+    });
+    const c = () => page.$(`[data-issue="${iid}"]`);
+    assert.match(c().querySelector('[data-act=shot-replace]').textContent, /Заменить/);
+    assert.equal(c().querySelectorAll('.shot-note').length, 2);
+    const input = c().querySelector('[data-shot-input]');
+    assert.equal(input.multiple, false);
+    const file = new page.window.File([Buffer.from(PNG_2.split(',')[1], 'base64')], 'mine.png', { type: 'image/png' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new page.window.Event('change'));
+    await sleep(80);
+    const saved = (await store.getReview(rid)).issues[0];
+    assert.equal(saved.screenshot, PNG_2);
+    assert.equal(saved.screenshotTruncated, false);
+    assert.equal(saved.screenshotNote, '');
+    assert.equal(c().querySelector('.shot img').getAttribute('src'), PNG_2);
+    assert.equal(c().querySelectorAll('.shot-note').length, 0);
+  });
+
+  test('«Заменить» перезаписывает файл скриншота в папке screenshots', async () => {
+    const page = await alphaPage();
+    await folder.writeAll(page.root, await store.getAllReviews());
+    const shots = () => page.root.at(page.root.list().find((n) => n.startsWith('Альфа')) + '/screenshots');
+    const name = shots().list().find((n) => n.startsWith('01 —'));
+    const input = card(page, page.a1).querySelector('[data-shot-input]');
+    const file = new page.window.File([Buffer.from(PNG_2.split(',')[1], 'base64')], 'mine.png', { type: 'image/png' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new page.window.Event('change'));
+    await sleep(80);
+    await folder.flushUnsaved(); // то же, что делает автосохранение
+    assert.deepEqual(shots().list().filter((n) => n.startsWith('01 —')), [name], 'файл тот же, лишних не появилось');
+    assert.deepEqual(Buffer.from(shots().at(name).bytes), Buffer.from(PNG_2.split(',')[1], 'base64'));
+  });
+
+  test('«Заменить» с не-картинкой — сообщение, скриншот прежний', async () => {
+    const page = await alphaPage();
+    const input = card(page, page.a1).querySelector('[data-shot-input]');
+    Object.defineProperty(input, 'files', { value: [new page.window.File(['x'], 'notes.txt', { type: 'text/plain' })], configurable: true });
+    input.dispatchEvent(new page.window.Event('change'));
+    await sleep(80);
+    assert.equal(page.$('#danger').open, true);
+    assert.match(page.$('#danger .danger-q').textContent, /Скриншот не заменён/);
+    page.$('#danger button[value=ok]').click();
+    assert.equal((await store.getReview(page.alpha.id)).issues[0].screenshot, page.a1.screenshot);
+  });
+
+  test('без скриншота — кнопка «Загрузить» своей картинки', async () => {
+    let iid;
+    const page = await loadPage('pages/review', {
+      setup: async () => {
+        const r = await store.createReview({ title: 'Без скриншота' });
+        iid = (await store.addIssue(r.id, makeIssue({ screenshot: null }))).issue.id;
+      },
+    });
+    const c = page.$(`[data-issue="${iid}"]`);
+    assert.equal(c.querySelector('.shot'), null);
+    assert.match(c.querySelector('[data-act=shot-replace]').textContent, /Загрузить/);
   });
 
   test('HTML в данных замечания выводится текстом', async () => {
@@ -934,5 +1002,335 @@ describe('фоновый скрипт на старом коде', () => {
     page = await pageWith(t, { ok: true, fingerprint: same });
     await sleep(30);
     assert.equal(page.$('.stale-bg'), null);
+  });
+});
+
+describe('«Видео»', () => {
+  async function alphaPage() {
+    const page = await seed();
+    await openReview(page, page.alpha);
+    return page;
+  }
+  const block = (page, issue) => page.$(`[data-issue="${issue.id}"] [data-video]`);
+  const movFile = (page, text = 'видео', name = 'Запись экрана.mov', type = 'video/quicktime') => new page.window.File([text], name, { type });
+  const issueOf = async (page, issue) => (await store.getReview(page.alpha.id)).issues.find((i) => i.id === issue.id);
+  const choose = async (page, issue, file) => {
+    const input = block(page, issue).querySelector('[data-video-input]');
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new page.window.Event('change'));
+    await sleep(80);
+  };
+
+  test('блок стоит между скриншотом и «Визуальными пояснениями»; без видео — приглашение добавить', async () => {
+    const page = await alphaPage();
+    const aside = page.$(`[data-issue="${page.a1.id}"] .aside`);
+    assert.deepEqual([...aside.children].map((el) => el.className), ['shot-wrap', 'vid', 'fix']);
+    const b = block(page, page.a1);
+    assert.equal(b.querySelector('.field-label').textContent, 'Видео');
+    assert.ok(b.querySelector('.vid-empty[data-act=video-pick]'));
+    assert.equal(b.querySelector('video'), null);
+    assert.match(b.querySelector('[data-video-input]').accept, /video\/\*/);
+    assert.match(b.querySelector('[data-video-input]').accept, /\.mov/);
+  });
+
+  test('выбор .mov: файл — в хранилище видео, в замечании — описание; появляется плеер, «Заменить» и «Удалить»', async () => {
+    const page = await alphaPage();
+    const file = movFile(page, 'моё видео');
+    await choose(page, page.a1, file);
+    const { video } = await issueOf(page, page.a1);
+    assert.equal(video.name, 'Запись экрана.mov');
+    assert.equal(video.type, 'video/quicktime');
+    assert.equal(video.size, file.size);
+    assert.equal(await videos.getVideo(video.id), file);
+    const b = block(page, page.a1);
+    assert.equal(b.querySelector('video').dataset.videoId, video.id);
+    assert.equal(b.querySelector('.vid-name').textContent, 'Запись экрана.mov');
+    assert.match(b.querySelector('[data-act=video-pick]').textContent, /Заменить/);
+    assert.ok(b.querySelector('[data-act=video-del]'));
+  });
+
+  test('замена: новое видео в замечании, прежний файл удалён из хранилища', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page, 'первое'));
+    const first = (await issueOf(page, page.a1)).video;
+    await choose(page, page.a1, movFile(page, 'второе', 'clip.mp4', 'video/mp4'));
+    const second = (await issueOf(page, page.a1)).video;
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.name, 'clip.mp4');
+    assert.equal(await videos.getVideo(first.id), undefined);
+    assert.ok(await videos.getVideo(second.id));
+  });
+
+  test('не видео — сообщение, ничего не сохраняется', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, new page.window.File(['x'], 'notes.txt', { type: 'text/plain' }));
+    assert.equal(page.$('#danger').open, true);
+    assert.match(page.$('#danger .danger-q').textContent, /Это не видео/);
+    page.$('#danger button[value=ok]').click();
+    assert.equal((await issueOf(page, page.a1)).video, undefined);
+  });
+
+  test('слишком большое видео — сообщение, ничего не сохраняется', async () => {
+    const page = await alphaPage();
+    const file = movFile(page);
+    Object.defineProperty(file, 'size', { value: videos.MAX_VIDEO_SIZE + 1 });
+    await choose(page, page.a1, file);
+    assert.match(page.$('#danger .danger-q').textContent, /Видео слишком большое/);
+    page.$('#danger button[value=ok]').click();
+    assert.equal((await issueOf(page, page.a1)).video, undefined);
+  });
+
+  test('перетаскивание файла в блок добавляет видео', async () => {
+    const page = await alphaPage();
+    const b = block(page, page.a1);
+    const e = new page.window.Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(e, 'dataTransfer', { value: { types: ['Files'], files: [movFile(page)] } });
+    b.dispatchEvent(e);
+    await sleep(80);
+    assert.equal(e.defaultPrevented, true);
+    assert.equal((await issueOf(page, page.a1)).video.name, 'Запись экрана.mov');
+  });
+
+  test('«Удалить» после подтверждения убирает видео из замечания и хранилища', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page));
+    const { video } = await issueOf(page, page.a1);
+    block(page, page.a1).querySelector('[data-act=video-del]').click();
+    await sleep(10);
+    assert.match(page.$('#danger .danger-q').textContent, /Удалить видео/);
+    page.$('#danger button[value=ok]').click();
+    await sleep(80);
+    assert.equal((await issueOf(page, page.a1)).video, null);
+    assert.equal(await videos.getVideo(video.id), undefined);
+    assert.ok(block(page, page.a1).querySelector('.vid-empty'));
+  });
+
+  test('удаление замечания удаляет и его видео', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page));
+    const { video } = await issueOf(page, page.a1);
+    page.$(`[data-issue="${page.a1.id}"] [data-act=delete]`).click();
+    await sleep(10);
+    assert.match(page.$('#danger .danger-alert').textContent, /со скриншотом, видео, описанием/);
+    page.$('#danger button[value=ok]').click();
+    await sleep(80);
+    assert.equal(await videos.getVideo(video.id), undefined);
+  });
+
+  test('удаление ревью удаляет видео его замечаний', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page));
+    const { video } = await issueOf(page, page.a1);
+    page.$('[data-act=delete-review]').click();
+    await sleep(10);
+    page.$('#danger button[value=ok]').click();
+    await sleep(80);
+    assert.equal(await store.getReview(page.alpha.id), null);
+    assert.equal(await videos.getVideo(video.id), undefined);
+  });
+
+  test('переустановка расширения: видео восстанавливается из папки и снова играет, файл на диске не трогается', async () => {
+    // 1. До переустановки: видео добавили на странице ревью, автосохранение записало его в папку.
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page, 'запись до переустановки'));
+    const { video } = await issueOf(page, page.a1);
+    await folder.flushUnsaved();
+    const root = page.root;
+    const sub = root.list().find((n) => n.startsWith('Альфа'));
+    const [name] = root.list(`${sub}/videos`);
+    const onDisk = root.at(`${sub}/videos/${name}`);
+    const writes = onDisk.writes;
+    assert.equal(onDisk.text(), 'запись до переустановки');
+
+    // 2. Переустановка: chrome.storage и IndexedDB расширения пусты. На странице настройки
+    //    «Восстановить» → папка открывается только для чтения.
+    const setup = await loadPage('pages/setup', { query: '?restore=1' });
+    assert.equal(await store.getReview(page.alpha.id), null, 'ревью в расширении нет');
+    assert.equal(await videos.getVideo(video.id), undefined, 'видео в расширении нет');
+    let mode;
+    globalThis.showDirectoryPicker = async (o) => ((mode = o.mode), root);
+    try {
+      setup.$('[data-act=pick]').click();
+      await sleep(150);
+    } finally {
+      delete globalThis.showDirectoryPicker;
+    }
+    assert.equal(mode, 'read');
+    assert.match(setup.$('.done h2').textContent, /Ревью восстановлены/);
+    assert.doesNotMatch(setup.$('.restored').textContent, /видео/i, 'все видео восстановлены');
+    const restored = (await store.getReview(page.alpha.id)).issues.find((i) => i.id === page.a1.id);
+    assert.deepEqual(restored.video, video);
+    assert.equal(await (await videos.getVideo(video.id)).text(), 'запись до переустановки');
+
+    // 3. Страница ревью после восстановления: плеер получает видео из хранилища расширения.
+    const review = await loadPage('pages/review', {
+      query: `?id=${page.alpha.id}`,
+      setup: async (env) => {
+        for (const [k, v] of setup.chrome.storage.local.data) await env.chrome.storage.local.set({ [k]: v });
+        for (const [n, db] of setup.indexedDB.databases) env.indexedDB.databases.set(n, db);
+      },
+    });
+    const b = review.$(`[data-issue="${page.a1.id}"] [data-video]`);
+    assert.equal(b.querySelector('.vid-name').textContent, 'Запись экрана.mov');
+    assert.match(b.querySelector('video').getAttribute('src'), /^blob:/);
+    assert.equal(b.querySelector('.vid-error').hidden, true);
+
+    // 4. Дальнейшие правки сохраняются в ту же папку, видео на диске не переписывается и не удаляется.
+    await store.updateIssue(page.alpha.id, page.a1.id, { title: 'Правка после восстановления' });
+    await folder.flushUnsaved();
+    assert.deepEqual(root.list().filter((n) => n.startsWith('Альфа')), [sub], 'дубликат папки не создаётся');
+    assert.equal(root.at(`${sub}/videos/${name}`), onDisk);
+    assert.equal(onDisk.writes, writes);
+    assert.equal(onDisk.text(), 'запись до переустановки');
+  });
+
+  // Ревью с видео, файл которого уже лежит в хранилище (content: null — файла нет).
+  async function pageWithVideo({ content = 'ролик' } = {}) {
+    const ctx = {};
+    const page = await loadPage('pages/review', {
+      setup: async () => {
+        const r = await store.createReview({ title: 'С видео' });
+        ctx.video = { id: crypto.randomUUID(), name: 'clip.mp4', type: 'video/mp4', size: 5, addedAt: 1 };
+        if (content !== null) await videos.putVideo(ctx.video.id, new Blob([content], { type: 'video/mp4' }));
+        ctx.reviewId = r.id;
+        ctx.issue = (await store.addIssue(r.id, makeIssue({ video: ctx.video }))).issue;
+      },
+    });
+    return { ...page, ...ctx, block: () => page.$(`[data-issue="${ctx.issue.id}"] [data-video]`) };
+  }
+
+  test('плеер получает видео из хранилища; размер файла — под плеером', async () => {
+    const page = await pageWithVideo({ content: 'ролик из хранилища' });
+    const player = page.block().querySelector('video');
+    assert.equal(await resolveObjectURL(player.getAttribute('src')).text(), 'ролик из хранилища');
+    assert.ok(player.hasAttribute('controls'));
+    assert.equal(page.block().querySelector('.vid-name').textContent, 'clip.mp4');
+    assert.equal(page.block().querySelector('.vid-meta span:last-child').textContent, '1 КБ');
+    assert.equal(page.block().querySelector('.vid-error').hidden, true);
+  });
+
+  test('файла видео нет в хранилище — подсказка добавить заново', async () => {
+    const page = await pageWithVideo({ content: null });
+    const error = page.block().querySelector('.vid-error');
+    assert.equal(error.hidden, false);
+    assert.equal(error.textContent, 'Файл видео не найден в расширении — добавьте его заново.');
+    assert.equal(page.block().querySelector('video').hasAttribute('src'), false);
+  });
+
+  test('браузер не может воспроизвести файл — подсказка сохранить в MP4 (H.264)', async () => {
+    const page = await pageWithVideo();
+    page.block().querySelector('video').dispatchEvent(new page.window.Event('error'));
+    const error = page.block().querySelector('.vid-error');
+    assert.equal(error.hidden, false);
+    assert.match(error.textContent, /Браузер не может воспроизвести этот файл\. Сохраните видео в MP4 \(H\.264\)/);
+  });
+
+  test('перерисовка не создаёт новую копию видео; удалённое видео освобождается', async (t) => {
+    const created = t.mock.method(URL, 'createObjectURL');
+    const revoked = t.mock.method(URL, 'revokeObjectURL');
+    const page = await pageWithVideo();
+    const src = page.block().querySelector('video').getAttribute('src');
+    page.$(`[data-issue="${page.issue.id}"] [data-sev=critical]`).click();
+    await sleep(80);
+    assert.equal(page.block().querySelector('video').getAttribute('src'), src);
+    assert.equal(created.mock.callCount(), 1);
+    assert.equal(revoked.mock.callCount(), 0);
+
+    page.block().querySelector('[data-act=video-del]').click();
+    await sleep(10);
+    page.$('#danger button[value=ok]').click();
+    await sleep(80);
+    assert.deepEqual(revoked.mock.calls.map((c) => c.arguments[0]), [src]);
+  });
+
+  test('«Заменить» и приглашение в пустом блоке открывают выбор файла', async (t) => {
+    const page = await pageWithVideo();
+    const picks = t.mock.method(page.window.HTMLInputElement.prototype, 'click');
+    page.block().querySelector('[data-act=video-pick]').click();
+    assert.equal(picks.mock.callCount(), 1);
+    assert.equal(picks.mock.calls[0].this, page.block().querySelector('[data-video-input]'));
+  });
+
+  test('«Отмена» в окне удаления оставляет видео', async () => {
+    const page = await pageWithVideo();
+    page.block().querySelector('[data-act=video-del]').click();
+    await sleep(10);
+    page.$('#danger button[value=cancel]').click();
+    await sleep(80);
+    const issue = (await store.getReview(page.reviewId)).issues[0];
+    assert.deepEqual(issue.video, page.video);
+    assert.ok(await videos.getVideo(page.video.id));
+  });
+
+  test('перетаскивание: подсветка блока только для файлов, снимается при уходе курсора', async () => {
+    const page = await alphaPage();
+    const b = block(page, page.a1);
+    const drag = (type, types) => {
+      const e = new page.window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(e, 'dataTransfer', { value: { types, files: [], dropEffect: 'none' } });
+      b.dispatchEvent(e);
+      return e;
+    };
+    assert.equal(drag('dragenter', ['text/plain']).defaultPrevented, false);
+    assert.equal(b.classList.contains('drop'), false);
+    drag('dragenter', ['Files']);
+    assert.equal(b.classList.contains('drop'), true);
+    assert.equal(drag('dragover', ['Files']).defaultPrevented, true);
+    drag('dragleave', ['Files']);
+    assert.equal(b.classList.contains('drop'), false);
+  });
+
+  test('среди перетащенных файлов берётся видео', async () => {
+    const page = await alphaPage();
+    const e = new page.window.Event('drop', { bubbles: true, cancelable: true });
+    const files = [new page.window.File(['x'], 'notes.txt', { type: 'text/plain' }), movFile(page, 'видео', 'clip.webm', 'video/webm')];
+    Object.defineProperty(e, 'dataTransfer', { value: { types: ['Files'], files } });
+    block(page, page.a1).dispatchEvent(e);
+    await sleep(80);
+    assert.equal((await issueOf(page, page.a1)).video.name, 'clip.webm');
+    assert.equal(page.$('#danger').open, false);
+  });
+
+  test('видео, брошенное мимо блоков, не открывается браузером вместо страницы и никуда не добавляется', async () => {
+    const page = await alphaPage();
+    const e = new page.window.Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(e, 'dataTransfer', { value: { types: ['Files'], files: [movFile(page)] } });
+    page.$('.top').dispatchEvent(e);
+    await sleep(80);
+    assert.equal(e.defaultPrevented, true);
+    assert.equal((await issueOf(page, page.a1)).video, undefined);
+  });
+
+  test('видео, тип которого браузер не указал, принимается по расширению .mov', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page, 'mov без типа', 'Запись.mov', ''));
+    const { video } = await issueOf(page, page.a1);
+    assert.equal(video.name, 'Запись.mov');
+    assert.equal(video.type, '');
+  });
+
+  test('выбор папки: итог восстановления сообщает о пропавших видео', async () => {
+    const page = await seed({ withFolder: false });
+    const saved = new MemDir('Старые ревью');
+    const video = { id: crypto.randomUUID(), name: 'нет.mov', type: 'video/quicktime', size: 1, addedAt: 1 };
+    await folder.writeReview(saved, { id: 'disk-v', title: 'С диска', createdAt: 1, updatedAt: 1, issues: [makeIssue({ video })] });
+    globalThis.showDirectoryPicker = async () => saved;
+    try {
+      page.$('#folder [data-act=pick]').click();
+      await sleep(200);
+    } finally {
+      delete globalThis.showDirectoryPicker;
+    }
+    assert.match(page.$('#folder .folder-state.warn').textContent, /Не удалось восстановить видео: 1/);
+  });
+
+  test('видео попадает в папку результатов при сохранении', async () => {
+    const page = await alphaPage();
+    await choose(page, page.a1, movFile(page, 'в папку'));
+    await folder.flushUnsaved();
+    const sub = page.root.list().find((n) => n.startsWith('Альфа'));
+    const [name] = page.root.list(`${sub}/videos`);
+    assert.match(name, /^01 — Видео — [0-9a-f]{6}\.mov$/);
+    assert.equal(page.root.at(`${sub}/videos/${name}`).text(), 'в папку');
   });
 });

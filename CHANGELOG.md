@@ -3,6 +3,20 @@
 Все заметные изменения расширения. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 Разделы собирает `npm run changelog-prepend` из сообщений коммитов; после сборки их можно поправить руками.
 
+## [1.3.0] — 2026-12-01
+
+### Новое
+
+- Видео в замечаниях ревью ([aa10f1f](https://github.com/allakin/Design-review-checker/commit/aa10f1f2ec42e23cf0f8a01e6054319b46fc98a5))
+
+### Исправления
+
+- Тесты хранилище и нарезка ([0570a2b](https://github.com/allakin/Design-review-checker/commit/0570a2b0e9e35ade22a04666c2905998d9d58935))
+
+### Документация
+
+- README — замена скриншота и видео в «Как пользоваться», без плашки Video tests ([2cf2f5a](https://github.com/allakin/Design-review-checker/commit/2cf2f5a773cf29673976b139f36e25570f2835b4))
+
 ## [1.2.1] — 2026-11-02
 
 ### Исправления

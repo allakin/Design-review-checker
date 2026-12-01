@@ -311,7 +311,8 @@ button { font: inherit; cursor: pointer; border: 0; border-radius: 10px; color: 
 /* Левая колонка карточки: скриншот + «Визуальные пояснения» */
 .issue > .aside { display: flex; flex-direction: column; gap: 18px; min-width: 0; align-self: start; }
 .shot-wrap { display: flex; flex-direction: column; gap: 10px; }
-.shot-wrap > .field-label { min-height: 28px; display: flex; align-items: center; }
+.shot-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.shot-head .spacer { flex: 1; }
 .shot-wrap .shot-note { margin-top: -2px; }
 .fix { position: relative; display: flex; flex-direction: column; gap: 10px; }
 .fix-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
@@ -345,6 +346,18 @@ button { font: inherit; cursor: pointer; border: 0; border-radius: 10px; color: 
 .fix-drop { display: none; position: absolute; left: 0; right: 0; bottom: 0; height: 236px; border-radius: 14px; border: 2px dashed var(--accent);
   background: rgba(13, 40, 28, .88); color: var(--accent-soft); font-weight: 600; font-size: 13px; place-items: center; align-content: center; gap: 8px; pointer-events: none; }
 .fix.drop .fix-drop { display: grid; justify-items: center; }
+
+/* Блок «Видео» — между скриншотом и «Визуальными пояснениями», одно видео на замечание */
+.vid { position: relative; display: flex; flex-direction: column; gap: 10px; }
+.vid .fix-empty { height: 132px; }
+.vid-body { border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: #000; }
+.vid-body video { display: block; width: 100%; max-height: 360px; background: #000; }
+.vid-meta { display: flex; gap: 8px; margin-top: -2px; font-size: 12px; color: var(--text-3); min-width: 0; }
+.vid-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vid .vid-error { margin-top: -2px; color: var(--warn); }
+.vid .fix-drop { top: 38px; height: auto; }
+.vid.drop .fix-drop { display: grid; justify-items: center; }
+.fix-add-btn.danger:hover { background: rgba(240, 68, 56, .16); color: #fecdca; }
 
 /* ---------- Редактор описания (pages/md-editor.js) ---------- */
 .md-ed { border: 1px solid var(--line); border-radius: 12px; background: rgba(255, 255, 255, .035); transition: border-color .15s, box-shadow .15s, background .15s; }

@@ -197,6 +197,26 @@ describe('скрипты и страницы', () => {
   });
 });
 
+describe('отпечаток кода фонового скрипта (lib/code-version.js)', () => {
+  // Модули, которые фоновый скрипт загружает (с вложенными импортами).
+  function importsOf(file, seen = new Set()) {
+    if (seen.has(file)) return seen;
+    seen.add(file);
+    for (const m of read(file).matchAll(/^import\s[^;]*?from\s+'(\.[^']+)'/gm)) {
+      importsOf(new URL(m[1], path(file)).pathname.slice(path('./').pathname.length), seen);
+    }
+    return seen;
+  }
+
+  test('в отпечаток входят все модули фонового скрипта — иначе старый код автосохранения не заметить', () => {
+    const files = [...read('lib/code-version.js').matchAll(/^\s+'([^']+\.js)',$/gm)].map((m) => m[1]);
+    for (const f of files) assert.ok(exists(f), `в FILES указан несуществующий ${f}`);
+    const loaded = importsOf(manifest.background.service_worker);
+    assert.ok(loaded.has('lib/videos.js'), 'видео пишет на диск фоновый скрипт');
+    for (const f of loaded) assert.ok(files.includes(f), `${f} не входит в FILES в lib/code-version.js`);
+  });
+});
+
 describe('сообщения между частями расширения', () => {
   const handled = new Set([...read('background.js').matchAll(/case '(drc:[\w]+)'/g)].map((m) => m[1]));
   const contentHandles = new Set([...read('content/content.js').matchAll(/msg\?\.type === '(drc:\w+)'/g)].map((m) => m[1]));

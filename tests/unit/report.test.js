@@ -17,6 +17,10 @@ import {
   SPECS_CSS,
   LIGHTBOX_CSS,
   fixImagesOf,
+  videoOf,
+  videoFileName,
+  installEmbeddedVideos,
+  VIDEO_DATA_SLOT,
 } from '../../lib/report.js';
 import { SEVERITIES } from '../../lib/constants.js';
 import { ICONS } from '../../lib/icons.js';
@@ -599,5 +603,160 @@ describe('описание в Markdown', () => {
   test('стили описания есть и на экране, и в печати', () => {
     assert.match(REPORT_CSS, /\.md li\.todo::before/);
     assert.match(REPORT_CSS, /\.md pre \{[^}]*white-space: pre-wrap/);
+  });
+});
+
+describe('видео в отчёте', () => {
+  const video = (over = {}) => ({ id: 'a1b2c3d4-0000-4000-8000-000000000000', name: 'Запись экрана.mov', type: 'video/quicktime', size: 10, addedAt: 1, ...over });
+  const docOf = (issue, opts) => parse(`<!doctype html><body>${buildReportBody(makeReview({ issues: [issue] }), opts)}</body>`);
+
+  test('videoOf: только объект с id', () => {
+    assert.equal(videoOf(makeIssue()), null);
+    assert.equal(videoOf(makeIssue({ video: null })), null);
+    assert.equal(videoOf(makeIssue({ video: { name: 'x' } })), null);
+    assert.deepEqual(videoOf(makeIssue({ video: video() })), video());
+  });
+
+  test('videoFileName: номер замечания, суффикс из id, расширение из имени или типа', () => {
+    assert.equal(videoFileName(video(), 3), '03 — Видео — a1b2c3.mov');
+    assert.equal(videoFileName(video({ name: '', type: 'video/webm' }), 1), '01 — Видео — a1b2c3.webm');
+    assert.equal(videoFileName(video({ name: 'без расширения', type: '' }), 1), '01 — Видео — a1b2c3.mp4');
+  });
+
+  test('по умолчанию (Отчёт.html в папке) плеер ссылается на файл в videos; блок — перед «Визуальными пояснениями»', () => {
+    const fixImg = { id: crypto.randomUUID(), src: PNG, name: '', addedAt: 1 };
+    const doc = docOf(makeIssue({ video: video(), fixImages: [fixImg] }));
+    const player = doc.querySelector('.video-block video');
+    assert.equal(player.getAttribute('src'), `videos/${encodeURIComponent('01 — Видео — a1b2c3.mov')}`);
+    assert.ok(player.hasAttribute('controls'));
+    assert.equal(player.dataset.videoId, video().id);
+    const labels = [...doc.querySelectorAll('article.issue .i-label')].map((l) => l.firstChild.textContent.trim());
+    assert.deepEqual(labels.slice(-3), ['Описание', 'Видео', 'Визуальные пояснения']);
+  });
+
+  test("videos: 'store' — без адреса (страница расширения подставит видео сама)", () => {
+    const player = docOf(makeIssue({ video: video() }), { videos: 'store' }).querySelector('.video-block video');
+    assert.equal(player.hasAttribute('src'), false);
+    assert.equal(player.dataset.videoId, video().id);
+  });
+
+  test("videos: 'embed' — плеер без адреса для встроенного видео; не встроенное — подсказка", () => {
+    const issues = [makeIssue({ video: video() }), makeIssue({ video: video({ id: 'ffffffff-0000-4000-8000-000000000000', name: 'потерянное.mp4' }) })];
+    const doc = parse(`<!doctype html><body>${buildReportBody(makeReview({ issues }), { videos: 'embed', embedded: new Set([video().id]) })}</body>`);
+    const [first, second] = doc.querySelectorAll('.video-block');
+    assert.equal(first.querySelector('video').hasAttribute('src'), false);
+    assert.equal(first.querySelector('video').dataset.videoId, video().id);
+    assert.equal(second.querySelector('video'), null);
+    assert.match(second.querySelector('.video-missing').textContent, /«потерянное\.mp4» не удалось встроить/);
+  });
+
+  test('документ для скачивания: место под данные видео и загрузчик; в Отчёт.html папки их нет', () => {
+    const review = makeReview({ issues: [makeIssue({ video: video() })] });
+    const embed = buildReportDocument(review, { videos: 'embed', embedded: new Set([video().id]) });
+    assert.equal(embed.split(VIDEO_DATA_SLOT).length, 2);
+    assert.ok(embed.indexOf(VIDEO_DATA_SLOT) < embed.indexOf('<script>'), 'данные видео — до загрузчика');
+    assert.ok(embed.includes(`(${installEmbeddedVideos.toString()})(document);`));
+    const file = buildReportDocument(review);
+    assert.ok(!file.includes(VIDEO_DATA_SLOT));
+    assert.ok(!file.includes('installEmbeddedVideos'));
+    const nothing = buildReportDocument(review, { videos: 'embed', embedded: new Set() });
+    assert.ok(!nothing.includes(VIDEO_DATA_SLOT), 'встраивать нечего — нет и места под данные');
+    assert.ok(!nothing.includes('installEmbeddedVideos'));
+  });
+
+  test('installEmbeddedVideos: куски base64 собираются в видео своего плеера', async () => {
+    const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 256));
+    const chunks = [bytes.subarray(0, 300), bytes.subarray(300, 600), bytes.subarray(600)].map((b) => b.toString('base64'));
+    const other = 'eeeeeeee-0000-4000-8000-000000000000';
+    const dom = new JSDOM(`<!doctype html><body>
+      <video data-video-id="${video().id}"></video><video data-video-id="${other}"></video><video data-video-id="без-данных"></video>
+      ${chunks.map((c) => `<script type="application/octet-stream" data-video-data="${video().id}" data-type="video/quicktime">${c}</script>`).join('\n')}
+      <script type="application/octet-stream" data-video-data="${other}" data-type="video/mp4">${Buffer.from('другое').toString('base64')}</script>
+    </body>`);
+    const made = [];
+    const original = URL.createObjectURL;
+    URL.createObjectURL = (blob) => (made.push(blob), `blob:test/${made.length}`);
+    try {
+      installEmbeddedVideos(dom.window.document);
+    } finally {
+      URL.createObjectURL = original;
+    }
+    const [a, b, c] = dom.window.document.querySelectorAll('video');
+    assert.equal(a.getAttribute('src'), 'blob:test/1');
+    assert.equal(b.getAttribute('src'), 'blob:test/2');
+    assert.equal(c.hasAttribute('src'), false);
+    assert.deepEqual(Buffer.from(await made[0].arrayBuffer()), bytes);
+    assert.equal(made[0].type, 'video/quicktime');
+    assert.equal(await made[1].text(), 'другое');
+  });
+
+  test('без видео блока нет', () => {
+    assert.equal(docOf(makeIssue()).querySelector('.video-block'), null);
+  });
+
+  test('XSS: имя файла экранировано', () => {
+    const doc = docOf(makeIssue({ video: video({ name: XSS }) }), { videos: 'embed' });
+    assert.equal(doc.querySelectorAll('[onerror]').length, 0);
+    assert.ok(doc.querySelector('.video-missing').textContent.includes(XSS));
+  });
+
+  test('videoFileName: расширение в нижнем регистре; слишком длинное или без точки — по типу', () => {
+    assert.equal(videoFileName(video({ name: 'Clip.MOV' }), 1), '01 — Видео — a1b2c3.mov');
+    assert.equal(videoFileName(video({ name: 'a.verylongext', type: 'video/ogg' }), 1), '01 — Видео — a1b2c3.ogv');
+    assert.equal(videoFileName(video({ name: undefined, type: undefined }), 12), '12 — Видео — a1b2c3.mp4');
+  });
+
+  test('подпись для PDF: в Отчёт.html папки — с путём к файлу, в скачанном файле — без пути', () => {
+    const file = docOf(makeIssue({ video: video() })).querySelector('.video-print').textContent;
+    assert.match(file, /videos\/01 — Видео — a1b2c3\.mov/);
+    const embed = docOf(makeIssue({ video: video() }), { videos: 'embed', embedded: new Set([video().id]) }).querySelector('.video-print').textContent;
+    assert.equal(embed.trim(), 'Видео «Запись экрана.mov» — смотрите в HTML-отчёте');
+  });
+
+  test('номер в имени файла — по месту замечания в ревью', () => {
+    const second = video({ id: 'bbbbbbbb-0000-4000-8000-000000000000' });
+    const doc = parse(`<!doctype html><body>${buildReportBody(makeReview({ issues: [makeIssue(), makeIssue({ video: second })] }))}</body>`);
+    assert.equal(doc.querySelector('.video-block video').getAttribute('src'), `videos/${encodeURIComponent('02 — Видео — bbbbbb.mov')}`);
+  });
+
+  test('XSS: id и тип видео экранированы в атрибутах', () => {
+    const evil = video({ id: `x" onerror="alert(1)`, type: `"><img src=x onerror=alert(1)>` });
+    for (const videos of ['file', 'store', 'embed']) {
+      const doc = docOf(makeIssue({ video: evil }), { videos, embedded: new Set([evil.id]) });
+      assert.equal(doc.querySelectorAll('[onerror]').length, 0, videos);
+      assert.equal(doc.querySelector('video').dataset.videoId, evil.id, videos);
+    }
+  });
+
+  test('installEmbeddedVideos: переносы строк в base64 не мешают, без data-type — video/mp4, лишние данные пропускаются', async () => {
+    const encoded = Buffer.from('видео без типа').toString('base64').replace(/(.{8})/g, '$1\n');
+    const dom = new JSDOM(`<!doctype html><body><video data-video-id="v1"></video>
+      <script type="application/octet-stream" data-video-data="v1">${encoded}</script>
+      <script type="application/octet-stream" data-video-data="сирота">${Buffer.from('x').toString('base64')}</script></body>`);
+    const made = [];
+    const original = URL.createObjectURL;
+    URL.createObjectURL = (blob) => (made.push(blob), 'blob:test/1');
+    try {
+      installEmbeddedVideos(dom.window.document);
+    } finally {
+      URL.createObjectURL = original;
+    }
+    assert.equal(made.length, 1, 'данные без плеера не декодируются');
+    assert.equal(made[0].type, 'video/mp4');
+    assert.equal(await made[0].text(), 'видео без типа');
+    assert.equal(dom.window.document.querySelector('script[data-video-data="v1"]').textContent, '', 'base64 освобождён');
+  });
+
+  test('installEmbeddedVideos в документе без видео ничего не делает', () => {
+    const dom = new JSDOM('<!doctype html><body><video data-video-id="v1"></video></body>');
+    installEmbeddedVideos(dom.window.document);
+    assert.equal(dom.window.document.querySelector('video').hasAttribute('src'), false);
+  });
+
+  test('в PDF вместо плеера — подпись, где смотреть видео', () => {
+    const print = REPORT_CSS.slice(REPORT_CSS.indexOf('@media print'));
+    assert.match(print, /\.video-player, \.video-missing \{ display: none; \}/);
+    assert.match(print, /\.video-print \{ display: block;/);
+    assert.match(REPORT_CSS, /\.video-print \{ display: none; \}/);
   });
 });
