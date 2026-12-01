@@ -9,6 +9,10 @@
 
 - Видео в замечаниях ревью ([aa10f1f](https://github.com/allakin/Design-review-checker/commit/aa10f1f2ec42e23cf0f8a01e6054319b46fc98a5))
 
+### Исправления
+
+- Тесты хранилище и нарезка ([0570a2b](https://github.com/allakin/Design-review-checker/commit/0570a2b0e9e35ade22a04666c2905998d9d58935))
+
 ## [1.2.1] — 2026-11-02
 
 ### Исправления
