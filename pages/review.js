@@ -1,11 +1,12 @@
 import * as store from '../lib/store.js';
 import { SEVERITIES, severityOf } from '../lib/constants.js';
-import { escapeHtml, formatDate, specsHtml, SPECS_CSS, LIGHTBOX_CSS, MD_CSS, fixImagesOf, installLightbox, lightboxIcons, navHtml, installToc } from '../lib/report.js';
+import { escapeHtml, formatDate, specsHtml, SPECS_CSS, LIGHTBOX_CSS, MD_CSS, fixImagesOf, videoOf, installLightbox, lightboxIcons, navHtml, installToc } from '../lib/report.js';
 import * as folder from '../lib/folder.js';
 import { normalizeUrl, safeHref } from '../lib/url.js';
 import { icon } from '../lib/icons.js';
 import { editorHtml, mountEditor } from './md-editor.js';
 import { readImageFiles } from '../lib/images.js';
+import { getVideo, putVideo, deleteVideo, deleteVideosOf, isVideoFile, formatSize, MAX_VIDEO_SIZE } from '../lib/videos.js';
 import { codeFingerprint, REOPEN_KEY } from '../lib/code-version.js';
 
 const main = document.getElementById('main');
@@ -240,7 +241,9 @@ async function deleteReviewFlow({ id, title, createdAt, issueCount, issues }) {
   const count = issueCount ?? issues?.length ?? 0;
   if (!(await confirmReviewDeletion({ id, title, count, diskPath: sub ? `${dir.name}/${sub}` : '' }))) return false;
   // Сначала удаляем ревью — тогда отложенное автосохранение уже не пересоздаст его папку.
+  const full = await store.getReview(id);
   await store.deleteReview(id);
+  await deleteVideosOf(full?.issues);
   let result = { deleted: false };
   try {
     result = await folder.deleteReviewFolder({ id, title, createdAt }, { request: true });
@@ -373,6 +376,7 @@ async function render() {
 
   for (const card of main.querySelectorAll('[data-issue]')) bindIssue(card, review, issues.find((i) => i.id === card.dataset.issue));
   disposeToc = installToc(document);
+  showVideos();
 
   if (focusKey) {
     const [issueId, field, s, e] = focusKey;
@@ -402,10 +406,19 @@ function issueHtml(issue, k, total) {
     <span class="num issue-num" title="Замечание №${k + 1}">#${k + 1}</span>
     <div class="aside">
       <div class="shot-wrap">
-        ${issue.screenshot ? `<div class="field-label">Скриншот области с сайта</div><div class="shot" data-act="zoom"><img src="${escapeHtml(issue.screenshot)}" alt=""></div>` : ''}
+        <div class="shot-head">
+          <span class="field-label">Скриншот области с сайта</span>
+          <span class="spacer"></span>
+          <button class="fix-add-btn" data-act="shot-replace" title="${issue.screenshot ? 'Заменить скриншот своей картинкой' : 'Загрузить свою картинку'}">${
+            issue.screenshot ? `${icon('swap', 14)} Заменить` : `${icon('plus', 14)} Загрузить`
+          }</button>
+          <input type="file" accept="image/*" hidden data-shot-input>
+        </div>
+        ${issue.screenshot ? `<div class="shot" data-act="zoom"><img src="${escapeHtml(issue.screenshot)}" alt=""></div>` : ''}
         ${issue.screenshotTruncated ? '<div class="shot-note">Элемент снят не целиком — он слишком большой</div>' : ''}
         ${issue.screenshotNote ? `<div class="shot-note">${escapeHtml(issue.screenshotNote)}</div>` : ''}
       </div>
+      ${videoBlockHtml(issue)}
       ${fixBlockHtml(issue, k)}
     </div>
     <div class="form">
@@ -439,6 +452,126 @@ function issueHtml(issue, k, total) {
   </article>`;
 }
 
+
+// Блок «Видео»: одно видео на замечание (запись экрана с анимацией, переходами, состояниями).
+// Сам файл — в IndexedDB (lib/videos.js), плеер получает его после отрисовки (showVideos).
+function videoBlockHtml(issue) {
+  const video = videoOf(issue);
+  return `
+      <section class="vid" data-video>
+        <div class="fix-head">
+          <span class="field-label">Видео</span>
+          <span class="spacer"></span>
+          ${
+            video
+              ? `<button class="fix-add-btn" data-act="video-pick" title="Заменить видео другим файлом">${icon('swap', 14)} Заменить</button>
+          <button class="fix-add-btn danger" data-act="video-del" title="Удалить видео">${icon('trash', 14)} Удалить</button>`
+              : `<button class="fix-add-btn" data-act="video-pick" title="Добавить видео">${icon('plus', 14)} Добавить</button>`
+          }
+          <input type="file" accept="video/*,.mov,.mp4,.m4v,.webm" hidden data-video-input>
+        </div>
+        ${
+          video
+            ? `<div class="vid-body"><video controls preload="metadata" playsinline data-video-id="${escapeHtml(video.id)}"></video></div>
+        <div class="vid-meta"><span class="vid-name"></span><span>${formatSize(video.size || 0)}</span></div>
+        <div class="shot-note vid-error" hidden></div>`
+            : `<button class="fix-body fix-empty vid-empty" data-act="video-pick">${icon('camera', 22)}<b>Добавьте видео</b><span>Перетащите сюда или выберите файл: MP4, MOV, WebM — до ${formatSize(MAX_VIDEO_SIZE)}</span></button>`
+        }
+        <div class="fix-drop">${icon('download', 20)} Отпустите, чтобы добавить</div>
+      </section>`;
+}
+
+const VIDEO_UNSUPPORTED = 'Браузер не может воспроизвести этот файл. Сохраните видео в MP4 (H.264) — например, в QuickTime: «Файл → Экспортировать как» — и замените.';
+
+// Адреса видео по id: при перерисовке плеер получает тот же адрес, а не новую копию файла.
+const videoUrls = new Map();
+
+async function showVideos() {
+  for (const el of main.querySelectorAll('video[data-video-id]')) {
+    const id = el.dataset.videoId;
+    const error = el.closest('[data-video]').querySelector('.vid-error');
+    const fail = (text) => {
+      error.textContent = text;
+      error.hidden = false;
+    };
+    el.addEventListener('error', () => fail(VIDEO_UNSUPPORTED));
+    let url = videoUrls.get(id);
+    if (!url) {
+      const blob = await getVideo(id).catch(() => null);
+      if (!blob) {
+        fail('Файл видео не найден в расширении — добавьте его заново.');
+        continue;
+      }
+      try {
+        url = URL.createObjectURL(blob);
+      } catch {
+        continue;
+      }
+      videoUrls.set(id, url);
+    }
+    if (el.isConnected) el.src = url;
+  }
+  // Адреса видео, которых на странице больше нет (удалили, заменили, открыли другое ревью), освобождаем.
+  const live = new Set([...main.querySelectorAll('video[data-video-id]')].map((el) => el.dataset.videoId));
+  for (const [id, url] of videoUrls) {
+    if (live.has(id)) continue;
+    URL.revokeObjectURL(url);
+    videoUrls.delete(id);
+  }
+}
+
+// Новое видео замечания (или замена прежнего): файл — в хранилище видео, описание — в замечание.
+async function setVideo(review, issue, file) {
+  if (!isVideoFile(file)) {
+    await notify('Это не видео', 'В блок «Видео» можно добавить MP4, MOV или WebM.');
+    return;
+  }
+  if (file.size > MAX_VIDEO_SIZE) {
+    await notify('Видео слишком большое', `Файл весит ${formatSize(file.size)}, можно — до ${formatSize(MAX_VIDEO_SIZE)}. Обрежьте запись или сожмите её.`);
+    return;
+  }
+  const video = { id: store.uid(), name: file.name || '', type: file.type || '', size: file.size, addedAt: Date.now() };
+  try {
+    await putVideo(video.id, file);
+  } catch (e) {
+    await notify('Видео не добавлено', e?.message || String(e));
+    return;
+  }
+  const old = videoOf(issue)?.id;
+  await write(() => store.updateIssue(review.id, issue.id, { video }));
+  if (old) await deleteVideo(old).catch(() => {});
+  render();
+}
+
+function bindVideo(card, review, issue) {
+  const block = card.querySelector('[data-video]');
+  const input = block.querySelector('[data-video-input]');
+  const video = videoOf(issue);
+  block.querySelectorAll('[data-act=video-pick]').forEach((btn) => btn.addEventListener('click', () => input.click()));
+  input.addEventListener('change', () => {
+    const [file] = input.files;
+    input.value = '';
+    if (file) setVideo(review, issue, file);
+  });
+  bindDrop(block, (files) => {
+    const list = [...files];
+    setVideo(review, issue, list.find(isVideoFile) || list[0]);
+  });
+  if (!video) return;
+  block.querySelector('.vid-name').textContent = video.name || 'Видео';
+  block.querySelector('[data-act=video-del]').addEventListener('click', async () => {
+    const { ok } = await showDialog({
+      question: 'Удалить видео из замечания?',
+      note: 'Видео пропадёт из замечания, отчёта и папки на диске. Восстановить его не получится — только добавить заново.',
+      confirmText: 'Удалить',
+      confirmIcon: 'trash',
+    });
+    if (!ok) return;
+    await write(() => store.updateIssue(review.id, issue.id, { video: null }));
+    await deleteVideo(video.id).catch(() => {});
+    render();
+  });
+}
 
 // Блок «Визуальные пояснения»: высота фиксирована, картинки прокручиваются внутри; клик — слайдшоу.
 function fixBlockHtml(issue, k) {
@@ -499,7 +632,7 @@ document.addEventListener('paste', async (e) => {
 // Картинку, брошенную мимо блока, браузер открыл бы вместо страницы ревью.
 for (const type of ['dragover', 'drop']) {
   document.addEventListener(type, (e) => {
-    if ([...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('[data-fix]')) e.preventDefault();
+    if ([...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('[data-fix], [data-video]')) e.preventDefault();
   });
 }
 
@@ -531,7 +664,27 @@ function bindFix(card, review, issue) {
     input.value = '';
     addFixFiles(review, issue, files);
   });
+  bindDrop(block, (files) => addFixFiles(review, issue, files));
 
+  block.querySelectorAll('[data-act=fix-del]').forEach((btn) =>
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const imageId = btn.closest('[data-fix-id]').dataset.fixId;
+      const { ok } = await showDialog({
+        question: 'Удалить картинку из визуальных пояснений?',
+        note: 'Картинка пропадёт из замечания, отчёта и папки на диске. Восстановить её не получится — только добавить заново.',
+        confirmText: 'Удалить',
+        confirmIcon: 'trash',
+      });
+      if (!ok) return;
+      await write(() => store.deleteFixImage(review.id, issue.id, imageId));
+      render();
+    }),
+  );
+}
+
+// Перетаскивание файлов в блок («Видео», «Визуальные пояснения»): подсветка и onFiles(FileList).
+function bindDrop(block, onFiles) {
   let depth = 0; // dragenter/dragleave приходят и от вложенных элементов
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   block.addEventListener('dragenter', (e) => {
@@ -556,27 +709,35 @@ function bindFix(card, review, issue) {
     e.preventDefault();
     depth = 0;
     block.classList.remove('drop');
-    addFixFiles(review, issue, e.dataTransfer.files);
+    onFiles(e.dataTransfer.files);
   });
+}
 
-  block.querySelectorAll('[data-act=fix-del]').forEach((btn) =>
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const imageId = btn.closest('[data-fix-id]').dataset.fixId;
-      const { ok } = await showDialog({
-        question: 'Удалить картинку из визуальных пояснений?',
-        note: 'Картинка пропадёт из замечания, отчёта и папки на диске. Восстановить её не получится — только добавить заново.',
-        confirmText: 'Удалить',
-        confirmIcon: 'trash',
-      });
-      if (!ok) return;
-      await write(() => store.deleteFixImage(review.id, issue.id, imageId));
-      render();
-    }),
-  );
+// Своя картинка вместо скриншота с сайта — когда плагином не удалось выделить нужный элемент.
+// Пометки о прежнем снимке («снят не целиком» и т. п.) к новой картинке не относятся — убираем.
+async function replaceScreenshot(review, issue, file) {
+  const { added, failed } = await readImageFiles([file]);
+  if (!added.length) {
+    await notify('Скриншот не заменён', failed[0] || 'Это не картинка. Выберите PNG, JPEG, WebP, GIF или другое изображение.');
+    return;
+  }
+  await write(() => store.updateIssue(review.id, issue.id, { screenshot: added[0].src, screenshotTruncated: false, screenshotNote: '' }));
+  render();
+}
+
+function bindShot(card, review, issue) {
+  const input = card.querySelector('[data-shot-input]');
+  card.querySelector('[data-act=shot-replace]').addEventListener('click', () => input.click());
+  input.addEventListener('change', () => {
+    const [file] = input.files;
+    input.value = '';
+    if (file) replaceScreenshot(review, issue, file);
+  });
 }
 
 function bindIssue(card, review, issue) {
+  bindShot(card, review, issue);
+  bindVideo(card, review, issue);
   bindFix(card, review, issue);
   const f = (name) => card.querySelector(`[data-field=${name}]`);
   f('title').value = issue.title;
@@ -615,7 +776,7 @@ function bindIssue(card, review, issue) {
       question: `Удалить замечание «${issue.title}»?`,
       alertTitle: 'Будет удалено без возможности восстановления:',
       alertItems: [
-        'замечание со скриншотом, описанием и стилями',
+        `замечание со скриншотом${videoOf(issue) ? ', видео' : ''}, описанием и стилями`,
         ...(sub ? [{ before: 'его скриншот и запись в ', code: sub, after: ' на диске' }] : []),
       ],
       note: 'Данные не сохранятся. Остальные замечания будут перенумерованы.',
@@ -624,6 +785,7 @@ function bindIssue(card, review, issue) {
     });
     if (!ok) return;
     await write(() => store.deleteIssue(review.id, issue.id));
+    await deleteVideosOf([issue]);
     render();
   });
   card.querySelector('[data-act=zoom]')?.addEventListener('click', () => {
@@ -689,7 +851,7 @@ function restoredHtml() {
     return '<div class="folder-state warn">В этой папке нет сохранённых ревью. Сохраняли в другом месте? Нажмите «Сменить» и укажите ту папку</div>';
   }
   const summary = folder.importSummary(restored);
-  const warn = restored.failed.length || restored.missingShots;
+  const warn = restored.failed.length || restored.missingShots || restored.missingVideos;
   return summary ? `<div class="folder-state ${warn ? 'warn' : 'ok'}">${escapeHtml(summary)}</div>` : '';
 }
 

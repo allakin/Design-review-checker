@@ -4,6 +4,8 @@ import { installEnv, makeIssue, makeReview, PNG, PNG_2, JPEG } from '../helpers/
 import { MemDir } from '../helpers/fs.js';
 import * as folder from '../../lib/folder.js';
 import * as store from '../../lib/store.js';
+import * as videos from '../../lib/videos.js';
+import { videoFileName } from '../../lib/report.js';
 
 let chrome;
 const status = () => chrome.storage.local.data.get(folder.KEY_FOLDER_STATUS);
@@ -545,7 +547,7 @@ describe('importFromFolder (восстановление после переус
     const root = await savedThenReinstalled([structuredClone(original)]);
 
     const result = await folder.importFromFolder(root);
-    assert.deepEqual(result, { found: 1, imported: 1, failed: [], missingShots: 0 });
+    assert.deepEqual(result, { found: 1, imported: 1, failed: [], missingShots: 0, missingVideos: 0 });
     const expected = structuredClone(original);
     delete expected.issues[1].screenshot; // пустой скриншот на диск не пишется — после восстановления поля просто нет
     assert.deepEqual(await store.getReview(original.id), expected);
@@ -553,6 +555,26 @@ describe('importFromFolder (восстановление после переус
     assert.equal(meta.updatedAt, original.updatedAt, 'дата изменения не сдвигается');
     assert.equal(meta.issueCount, 3);
     assert.match(meta.search, /оплата/);
+  });
+
+  test('скриншот, заменённый своей картинкой, восстанавливается заменённым; старый файл удалён', async () => {
+    const root = new MemDir('reviews-results');
+    const r = await store.createReview({ title: 'Своя картинка' });
+    const { issue } = await store.addIssue(r.id, makeIssue({ screenshot: PNG, screenshotTruncated: true, screenshotNote: 'Снято частично' }));
+    await folder.writeReview(root, await store.getReview(r.id));
+    // Так страница ревью сохраняет замену («Заменить» в блоке скриншота): png → jpg меняет и имя файла.
+    await store.updateIssue(r.id, issue.id, { screenshot: JPEG, screenshotTruncated: false, screenshotNote: '' });
+    const sub = await folder.writeReview(root, await store.getReview(r.id));
+    const shots = root.list(`${sub}/screenshots`);
+    assert.equal(shots.length, 1);
+    assert.match(shots[0], /\.jpg$/);
+
+    ({ chrome } = installEnv());
+    await folder.importFromFolder(root);
+    const [restored] = (await store.getReview(r.id)).issues;
+    assert.equal(restored.screenshot, JPEG);
+    assert.equal(restored.screenshotTruncated, false);
+    assert.equal(restored.screenshotNote, '');
   });
 
   test('после восстановления текущим становится последнее изменённое ревью; текущее не перебивается', async () => {
@@ -636,7 +658,7 @@ describe('importFromFolder (восстановление после переус
   });
 
   test('пустая папка — ничего не найдено', async () => {
-    assert.deepEqual(await folder.importFromFolder(new MemDir('reviews-results')), { found: 0, imported: 0, failed: [], missingShots: 0 });
+    assert.deepEqual(await folder.importFromFolder(new MemDir('reviews-results')), { found: 0, imported: 0, failed: [], missingShots: 0, missingVideos: 0 });
   });
 
   test('hasSavedReviews', async () => {
@@ -956,7 +978,7 @@ describe('картинки «Визуальные пояснения» на ди
     const original = makeReview({ issues: [makeIssue({ fixImages: [fix(PNG_2), fix(JPEG)] })] });
     const sub = await folder.writeReview(root, structuredClone(original));
     ({ chrome } = installEnv());
-    assert.deepEqual(await folder.importFromFolder(root), { found: 1, imported: 1, failed: [], missingShots: 0 });
+    assert.deepEqual(await folder.importFromFolder(root), { found: 1, imported: 1, failed: [], missingShots: 0, missingVideos: 0 });
     assert.deepEqual((await store.getReview(original.id)).issues[0].fixImages, original.issues[0].fixImages);
 
     const [, second] = JSON.parse(root.at(`${sub}/review.json`).text()).issues[0].fixImages;
@@ -965,5 +987,241 @@ describe('картинки «Визуальные пояснения» на ди
     const result = await folder.importFromFolder(root);
     assert.equal(result.missingShots, 1);
     assert.deepEqual((await store.getReview(original.id)).issues[0].fixImages.map((i) => i.src), [PNG_2]);
+  });
+});
+
+describe('видео замечаний на диске', () => {
+  const bytesOf = (text) => new TextEncoder().encode(text);
+  // Видео кладётся в хранилище видео (IndexedDB), в замечании — только описание.
+  async function withVideo(text = 'видео-1', { name = 'Запись экрана.mov', type = 'video/quicktime' } = {}) {
+    const video = { id: crypto.randomUUID(), name, type, size: bytesOf(text).length, addedAt: 1 };
+    await videos.putVideo(video.id, new Blob([text], { type }));
+    return video;
+  }
+  const videosDir = (root, sub) => root.at(`${sub}/videos`);
+
+  test('видео пишется в подпапку videos, review.json и отчёт ссылаются на файл', async () => {
+    const root = await connected();
+    const video = await withVideo('мой ролик');
+    const review = makeReview({ issues: [makeIssue({ title: 'Анимация', video })] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    const name = videoFileName(video, 1);
+    assert.match(name, /^01 — Видео — [0-9a-f]{6}\.mov$/);
+    assert.deepEqual(videosDir(root, sub).list(), [name]);
+    assert.equal(videosDir(root, sub).at(name).text(), 'мой ролик');
+    const saved = JSON.parse(root.at(`${sub}/review.json`).text()).issues[0].video;
+    assert.deepEqual(saved, { ...video, file: `videos/${name}` });
+    assert.ok(root.at(`${sub}/Отчёт.html`).text().includes(`src="videos/${encodeURIComponent(name)}"`));
+  });
+
+  test('без видео подпапка videos не создаётся, в review.json — video: null', async () => {
+    const root = await connected();
+    const review = makeReview({ issues: [makeIssue()] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    assert.equal(root.has(`${sub}/videos`), false);
+    assert.equal(JSON.parse(root.at(`${sub}/review.json`).text()).issues[0].video, null);
+  });
+
+  test('видео без изменений не переписывается; заменённое — старый файл удаляется, удалённое — пропадает с диска', async () => {
+    const root = await connected();
+    const first = await withVideo('первое');
+    const review = makeReview({ issues: [makeIssue({ video: first })] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    const firstName = videoFileName(first, 1);
+    await store.updateIssue(review.id, review.issues[0].id, { title: 'Правка текста' });
+    await folder.writeReview(root, review);
+    assert.equal(videosDir(root, sub).at(firstName).writes, 1, 'не переписан');
+
+    const second = await withVideo('второе видео', { name: 'clip.mp4', type: 'video/mp4' });
+    await store.updateIssue(review.id, review.issues[0].id, { video: second });
+    await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), [videoFileName(second, 1)]);
+    assert.match(videoFileName(second, 1), /\.mp4$/);
+
+    await store.updateIssue(review.id, review.issues[0].id, { video: null });
+    await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), []);
+  });
+
+  test('чужие файлы в videos не удаляются', async () => {
+    const root = await connected();
+    const review = makeReview({ issues: [makeIssue({ video: await withVideo() })] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    videosDir(root, sub).put('мой файл.mp4', 'x');
+    await store.updateIssue(review.id, review.issues[0].id, { video: null });
+    await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), ['мой файл.mp4']);
+  });
+
+  test('после переустановки видео восстанавливается из папки в хранилище расширения', async () => {
+    const root = new MemDir('reviews-results');
+    const video = await withVideo('ролик для восстановления');
+    const original = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(original);
+    await folder.writeReview(root, original);
+
+    ({ chrome } = installEnv());
+    assert.equal(await videos.getVideo(video.id), undefined, 'хранилище пустое');
+    const result = await folder.importFromFolder(root);
+    assert.equal(result.missingVideos, 0);
+    const restored = (await store.getReview(original.id)).issues[0].video;
+    assert.deepEqual(restored, video);
+    const blob = await videos.getVideo(video.id);
+    assert.equal(await blob.text(), 'ролик для восстановления');
+    assert.equal(blob.type, 'video/quicktime');
+  });
+
+  test('пропавший файл видео: замечание восстанавливается без видео и считается в missingVideos', async () => {
+    const root = new MemDir('reviews-results');
+    const video = await withVideo();
+    const original = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(original);
+    const sub = await folder.writeReview(root, original);
+    await videosDir(root, sub).removeEntry(videoFileName(video, 1));
+
+    ({ chrome } = installEnv());
+    const result = await folder.importFromFolder(root);
+    assert.equal(result.missingVideos, 1);
+    assert.equal((await store.getReview(original.id)).issues[0].video, undefined);
+    assert.match(folder.importSummary(result), /Не удалось восстановить видео: 1/);
+  });
+
+  test('файл видео есть, но не читается: описание остаётся, следующее сохранение не удаляет файл с диска', async () => {
+    const root = new MemDir('reviews-results');
+    const video = await withVideo('занятый файл');
+    const original = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(original);
+    const sub = await folder.writeReview(root, original);
+    const name = videoFileName(video, 1);
+    const onDisk = videosDir(root, sub).at(name);
+    const realGetFile = onDisk.getFile.bind(onDisk);
+    onDisk.getFile = async () => ({
+      ...(await realGetFile()),
+      arrayBuffer: async () => {
+        throw Object.assign(new Error('файл занят'), { name: 'NotReadableError' });
+      },
+    });
+
+    ({ chrome } = installEnv());
+    const result = await folder.importFromFolder(root);
+    assert.equal(result.missingVideos, 1);
+    assert.deepEqual((await store.getReview(original.id)).issues[0].video, video);
+
+    await folder.setDir(root);
+    await store.updateIssue(original.id, original.issues[0].id, { title: 'Правка' });
+    await folder.flushUnsaved();
+    assert.deepEqual(videosDir(root, sub).list(), [name]);
+    assert.equal(onDisk.text(), 'занятый файл');
+  });
+
+  test('видео нет в хранилище: файл не пишется, отчёт и review.json пишутся; появилось — допишется', async () => {
+    const root = await connected();
+    const video = { id: crypto.randomUUID(), name: 'потом.mp4', type: 'video/mp4', size: 5, addedAt: 1 };
+    const review = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), []);
+    assert.ok(root.has(`${sub}/Отчёт.html`));
+    assert.equal(JSON.parse(root.at(`${sub}/review.json`).text()).issues[0].video.file, `videos/${videoFileName(video, 1)}`);
+
+    await videos.putVideo(video.id, new Blob(['видео']));
+    await folder.writeReview(root, review);
+    assert.equal(videosDir(root, sub).at(videoFileName(video, 1)).text(), 'видео');
+  });
+
+  test('перестановка замечаний переименовывает файлы видео по новым номерам', async () => {
+    const root = await connected();
+    const a = await withVideo('видео А');
+    const b = await withVideo('видео Б', { name: 'b.mp4', type: 'video/mp4' });
+    const review = makeReview({ issues: [makeIssue({ video: a }), makeIssue({ video: b })] });
+    await store.importReview(review);
+    const sub = await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), [videoFileName(a, 1), videoFileName(b, 2)]);
+    await store.moveIssue(review.id, review.issues[0].id, 1);
+    await folder.writeReview(root, review);
+    assert.deepEqual(videosDir(root, sub).list(), [videoFileName(b, 1), videoFileName(a, 2)].sort());
+    assert.equal(videosDir(root, sub).at(videoFileName(a, 2)).text(), 'видео А');
+  });
+
+  test('фоновое автосохранение (syncReview) пишет видео в папку', async () => {
+    const root = await connected();
+    const video = await withVideo('из фона');
+    const r = await store.createReview({ title: 'Фон' });
+    await store.addIssue(r.id, makeIssue({ video }));
+    await folder.syncReview(await store.getReview(r.id));
+    const sub = root.list().find((n) => n.startsWith('Фон'));
+    assert.equal(videosDir(root, sub).at(videoFileName(video, 1)).text(), 'из фона');
+    assert.equal(status().state, 'ok');
+  });
+
+  test('ревью, записанное прежним форматом (v2, без видео), перезаписывается и получает видео на диске', async () => {
+    const root = await connected();
+    const video = await withVideo('старый формат');
+    const r = await store.createReview({ title: 'Старое' });
+    await store.addIssue(r.id, makeIssue({ video }));
+    const { updatedAt } = await store.getReview(r.id);
+    await chrome.storage.local.set({ folderSynced: { [r.id]: { at: updatedAt, v: 2 } } });
+    assert.equal(folder.WRITER_VERSION, 3);
+    assert.equal(await folder.flushUnsaved(), 1);
+    const sub = root.list().find((n) => n.startsWith('Старое'));
+    assert.deepEqual(videosDir(root, sub).list(), [videoFileName(video, 1)]);
+  });
+
+  test('восстановление: видео без id в review.json получает новый id, файл кладётся под ним', async () => {
+    const root = new MemDir('reviews-results');
+    const video = await withVideo('без id');
+    const original = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(original);
+    const sub = await folder.writeReview(root, original);
+    const json = JSON.parse(root.at(`${sub}/review.json`).text());
+    delete json.issues[0].video.id;
+    root.put(`${sub}/review.json`, JSON.stringify(json));
+
+    ({ chrome } = installEnv());
+    await folder.importFromFolder(root);
+    const restored = (await store.getReview(original.id)).issues[0].video;
+    assert.match(restored.id, /^[0-9a-f-]{36}$/);
+    assert.notEqual(restored.id, video.id);
+    assert.equal(await (await videos.getVideo(restored.id)).text(), 'без id');
+  });
+
+  test('восстановление: путь к видео за пределами папки ревью — видео не восстанавливается', async () => {
+    const root = new MemDir('reviews-results');
+    const original = makeReview({ issues: [makeIssue({ video: await withVideo() })] });
+    await store.importReview(original);
+    const sub = await folder.writeReview(root, original);
+    root.put('чужое.mov', 'чужой файл');
+    const json = JSON.parse(root.at(`${sub}/review.json`).text());
+    json.issues[0].video.file = '../чужое.mov';
+    root.put(`${sub}/review.json`, JSON.stringify(json));
+
+    ({ chrome } = installEnv());
+    const result = await folder.importFromFolder(root);
+    assert.equal(result.missingVideos, 1);
+    assert.equal((await store.getReview(original.id)).issues[0].video, undefined);
+  });
+
+  test('восстановление ревью без видео не трогает хранилище видео', async () => {
+    const root = new MemDir('reviews-results');
+    const original = makeReview({ issues: [makeIssue()] });
+    await store.importReview(original);
+    await folder.writeReview(root, original);
+    const env = installEnv();
+    chrome = env.chrome;
+    const result = await folder.importFromFolder(root);
+    assert.equal(result.missingVideos, 0);
+    assert.equal(env.indexedDB.databases.has('drc-videos'), false);
+  });
+
+  test('ревью, пропавшие из папки и удалённые из расширения, забирают с собой видео', async () => {
+    const video = await withVideo();
+    const review = makeReview({ issues: [makeIssue({ video })] });
+    await store.importReview(review);
+    await folder.forgetMissing([review.id]);
+    assert.equal(await videos.getVideo(video.id), undefined);
   });
 });
